@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useMemo } from 'react';
-import { supabase } from './supabaseClient';
+import { supabase, isSupabaseConfigured } from './supabaseClient';
 import {
   Folder, FileSpreadsheet, Search, ClipboardPaste, LogOut,
   Edit3, ChevronRight, Home, X, MessageSquare
@@ -12,7 +12,6 @@ const MESES_ES = [
   'JULIO', 'AGOSTO', 'SEPTIEMBRE', 'OCTUBRE', 'NOVIEMBRE', 'DICIEMBRE'
 ];
 
-// Color suave de fila según estado para la vista lineal del Admin
 function getRowStyleByEstado(estado = '') {
   const e = estado.toLowerCase();
   if (e.includes('cumplida')) return 'bg-emerald-700/15 hover:bg-emerald-700/25 text-slate-900';
@@ -38,6 +37,7 @@ export default function App() {
   const [session, setSession] = useState(null);
   const [profile, setProfile] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [authError, setAuthError] = useState('');
 
   const [profiles, setProfiles] = useState([]);
   const [orders, setOrders] = useState([]);
@@ -56,15 +56,20 @@ export default function App() {
   const [selectedOrderDetail, setSelectedOrderDetail] = useState(null);
 
   useEffect(() => {
+    if (!isSupabaseConfigured) {
+      setLoading(false);
+      return;
+    }
+
     supabase.auth.getSession().then(({ data: { session } }) => {
       setSession(session);
-      if (session) loadUserData(session.user.id);
+      if (session?.user) loadUserData(session.user);
       else setLoading(false);
     });
 
     const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
       setSession(session);
-      if (session) loadUserData(session.user.id);
+      if (session?.user) loadUserData(session.user);
       else {
         setProfile(null);
         setLoading(false);
@@ -74,13 +79,43 @@ export default function App() {
     return () => subscription.unsubscribe();
   }, []);
 
-  async function loadUserData(userId) {
+  async function loadUserData(user) {
     setLoading(true);
-    const { data: userProf } = await supabase.from('profiles').select('*').eq('id', userId).single();
+    setAuthError('');
+
+    let { data: userProf } = await supabase
+      .from('profiles')
+      .select('*')
+      .eq('id', user.id)
+      .maybeSingle();
+
+    // Si el usuario existe en Auth pero no tiene fila en profiles, se crea automáticamente
+    if (!userProf && user.email) {
+      const defaultName = user.user_metadata?.full_name || user.email.split('@')[0];
+      const { data: createdProf, error: insertErr } = await supabase
+        .from('profiles')
+        .upsert({
+          id: user.id,
+          email: user.email,
+          full_name: defaultName,
+          role: 'vendedor',
+          turno: 'Turno Mañana',
+        })
+        .select()
+        .single();
+
+      if (insertErr) {
+        setAuthError(`No se pudo cargar o crear tu perfil: ${insertErr.message}`);
+        setLoading(false);
+        return;
+      }
+      userProf = createdProf;
+    }
+
     setProfile(userProf);
 
     if (userProf?.role === 'vendedor') {
-      setSelectedTurno(userProf.turno);
+      setSelectedTurno(userProf.turno || 'Turno Mañana');
       setSelectedVendedor(userProf);
     }
 
@@ -104,7 +139,7 @@ export default function App() {
   }
 
   useEffect(() => {
-    if (!session) return;
+    if (!session || !isSupabaseConfigured) return;
     const ordersChannel = supabase
       .channel('public:orders')
       .on('postgres_changes', { event: '*', schema: 'public', table: 'orders' }, () => fetchOrders())
@@ -117,7 +152,7 @@ export default function App() {
   }, [session]);
 
   useEffect(() => {
-    if (!profile || !selectedVendedor) {
+    if (!profile || !selectedVendedor || !isSupabaseConfigured) {
       setActiveViewers([]);
       return;
     }
@@ -171,7 +206,6 @@ export default function App() {
     });
   }, [orders, searchQuery, selectedVendedor, selectedTurno, profiles]);
 
-  // Agrupación por mes para estilo lineal tipo planilla
   const groupedByMonth = useMemo(() => {
     const groups = [];
     for (const order of filteredOrders) {
@@ -189,16 +223,30 @@ export default function App() {
   const estadosList = options.filter((o) => o.category === 'estado');
   const horariosList = options.filter((o) => o.category === 'horario');
 
+  if (!isSupabaseConfigured) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-slate-100 p-4">
+        <div className="bg-white p-6 rounded-2xl border border-amber-300 max-w-md w-full space-y-3 shadow">
+          <h2 className="font-bold text-slate-900 text-lg">Faltan variables de entorno en Render</h2>
+          <p className="text-sm text-slate-600">
+            Agrega <strong>VITE_SUPABASE_URL</strong> y <strong>VITE_SUPABASE_ANON_KEY</strong> en{' '}
+            <em>Environment</em> de Render y haz <em>Clear build cache & deploy</em>.
+          </p>
+        </div>
+      </div>
+    );
+  }
+
   if (loading) {
     return (
-      <div className="min-h-screen flex items-center justify-center bg-slate-50">
+      <div className="min-h-screen flex items-center justify-center bg-slate-100">
         <div className="animate-spin rounded-full h-10 w-10 border-b-2 border-sky-600"></div>
       </div>
     );
   }
 
   if (!session || !profile) {
-    return <LoginScreen />;
+    return <LoginScreen externalError={authError} />;
   }
 
   const isAdmin = profile.role === 'admin';
@@ -408,7 +456,6 @@ export default function App() {
               )}
             </div>
 
-            {/* Formato Lineal Compacto inspirado en planilla */}
             <div className="overflow-x-auto">
               <table className="w-full text-left border-collapse text-xs">
                 <thead>
@@ -435,7 +482,6 @@ export default function App() {
                   ) : (
                     groupedByMonth.map((group) => (
                       <React.Fragment key={group.month}>
-                        {/* Separador lineal de mes similar a NOVIEMBRE / DICIEMBRE */}
                         <tr>
                           <td
                             colSpan={10}
@@ -584,18 +630,22 @@ export default function App() {
   );
 }
 
-function LoginScreen() {
+function LoginScreen({ externalError = '' }) {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
-  const [error, setError] = useState('');
+  const [error, setError] = useState(externalError);
   const [loading, setLoading] = useState(false);
+
+  useEffect(() => {
+    if (externalError) setError(externalError);
+  }, [externalError]);
 
   async function handleLogin(e) {
     e.preventDefault();
     setLoading(true);
     setError('');
-    const { error } = await supabase.auth.signInWithPassword({ email, password });
-    if (error) setError('Credenciales incorrectas. Verifica tu correo y contraseña.');
+    const { error } = await supabase.auth.signInWithPassword({ email: email.trim(), password });
+    if (error) setError(error.message || 'Credenciales incorrectas.');
     setLoading(false);
   }
 
